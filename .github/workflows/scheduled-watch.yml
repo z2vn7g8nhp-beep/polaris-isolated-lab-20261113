@@ -27,6 +27,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
+    outputs:
+      pages_artifact_uploaded: ${{ steps.pages_artifact.outcome == 'success' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,21 +39,20 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Run independent movie monitor
         id: monitor
-        continue-on-error: true
         env:
           STATE_MASTER_KEY: ${{ secrets.WATCH_SITE_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
           WATCH_MODE: ${{ inputs.mode || 'check' }}
         run: node backend/run.mjs
-      - name: Report a monitoring failure
-        if: steps.monitor.outcome == 'failure'
-        run: echo '::warning::The monitor failed. Existing state was retained where possible; check the Site status and run logs.'
       - uses: actions/upload-pages-artifact@v3
+        id: pages_artifact
+        if: ${{ !cancelled() && steps.monitor.outputs.snapshot_ready == 'true' }}
         with:
           path: docs
 
   publish:
     needs: watch
+    if: ${{ !cancelled() && needs.watch.outputs.pages_artifact_uploaded == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
