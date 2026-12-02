@@ -50,7 +50,7 @@ export function dbEnv(path = ":memory:", master = "test-only") {
       .digest("base64"),
   };
 }
-export async function call(env, path, body) {
+export async function call(env, path, body, { allowErrorResult = false } = {}) {
   const r = await worker.fetch(
     new Request("https://local.invalid/api/" + path, {
       method: body === undefined ? "GET" : "POST",
@@ -61,7 +61,8 @@ export async function call(env, path, body) {
     {},
   );
   const result = await r.json();
-  if (!r.ok || result.error) throw new Error(result.error || "监测操作失败");
+  if (!r.ok || (result.error && !allowErrorResult))
+    throw new Error(result.error || "监测操作失败");
   return result;
 }
 const value = (env, key, defaultValue = null) => {
@@ -307,7 +308,9 @@ export async function processRun(runtime, envelope, { mode = "check" } = {}) {
   let result = { status: true };
   if (mode !== "status")
     try {
-      result = await call(env, "tick", { source: "github-actions" });
+      result = await call(
+        env, "tick", { source: "github-actions" }, { allowErrorResult: true },
+      );
     } catch (error) {
       result = { error: error.message };
     }

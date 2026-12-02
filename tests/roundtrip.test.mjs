@@ -47,3 +47,42 @@ test('independent runner retains stars, deduplication and queued alerts across e
     await assert.rejects(createRuntime({master:'incorrect-master-key',identity,snapshot:third.snapshot,path:join(dir,'wrong.sqlite')}));
   }finally{globalThis.fetch=originalFetch;rmSync(dir,{recursive:true,force:true})}
 });
+
+test('runner keeps partial check diagnostics out of snapshots and reports cooldown during backoff', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polaris-failure-'));
+  const originalFetch = globalThis.fetch;
+  try {
+    const master = 'test-snapshot-key';
+    const identity = await seal({ kv: [] }, await keyBytes(master, 'server'));
+    const runtime = await createRuntime({ master, identity, path: join(dir, 'first.sqlite') });
+    let requests = 0;
+    globalThis.fetch = async (url) => {
+      requests++;
+      const cinemaId = new URL(url).searchParams.get('cinemaId');
+      if (cinemaId === '39869')
+        throw new DOMException('private-response-details', 'TimeoutError');
+      return Response.json({ showData: { cinemaId, movies: [] } });
+    };
+
+    const failed = await processRun(runtime, null);
+    assert.equal(failed.publicData.lastRunOutcome, 'error');
+    assert.equal(failed.result.checks.length, 1);
+    assert.deepEqual(failed.result.failure, {
+      stage: 'cinema-request', cinemaId: '39869', reason: 'request-timeout',
+    });
+    assert.doesNotMatch(JSON.stringify(failed.result), /private-response-details/);
+    assert.equal(failed.publicData.lastError, failed.result.error);
+    assert.equal(failed.publicData.failure, undefined);
+
+    const restored = await createRuntime({
+      master, identity, snapshot: failed.snapshot, path: join(dir, 'second.sqlite'),
+    });
+    const retry = await processRun(restored, null);
+    assert.equal(retry.publicData.lastRunOutcome, 'cooldown');
+    assert.equal(retry.publicData.lastError, failed.publicData.lastError);
+    assert.equal(requests, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

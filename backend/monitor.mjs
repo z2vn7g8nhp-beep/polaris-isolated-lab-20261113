@@ -44,6 +44,23 @@ const json = (v, status = 200) =>
     },
   });
 class RiskError extends Error {}
+function failureReason(error) {
+  if (error?.name === "TimeoutError" || error?.name === "AbortError")
+    return "request-timeout";
+  if (error?.name === "SyntaxError") return "invalid-json";
+  const code = error?.cause?.code;
+  const networkCodes = [
+    "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN",
+    "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET",
+  ];
+  if (networkCodes.includes(code))
+    return code;
+  if (error?.message === "fetch failed" || error?.message === "terminated")
+    return "network-error";
+  const status = /^猫眼 HTTP ([1-5]\d{2})$/.exec(error?.message);
+  if (status) return `http-${status[1]}`;
+  return "unexpected";
+}
 const q = (env, sql, ...args) => env.DB.prepare(sql).bind(...args);
 async function get(env, key, def = null) {
   const r = await q(env, "SELECT value FROM radar_kv WHERE key=?", key).first();
@@ -694,30 +711,34 @@ async function tick(env) {
   ).run();
   if (!lease.meta.changes) return { busy: true };
   const previousSuccess = await get(env, "last_success");
+  const checks = [];
+  let stage = "prepare";
+  let cinemaId;
   try {
     await seed(env);
     const paused = await get(env, "paused");
     if (paused) {
+      stage = "delivery";
       await deliver(env);
       return { paused };
     }
     const next = await get(env, "next_request", 0);
     if (next > now()) {
+      stage = "delivery";
       await deliver(env);
       return { cooldown: true, next };
     }
     // Allow ten seconds of runner-start jitter around the two-minute target.
     await set(env, "next_request", now() + CADENCE.cinemaCooldownSeconds);
-    const checks = [];
     for (const cinema of CINEMAS) {
-      checks.push(
-        await ingestCinema(
-          env,
-          await source("cinemaDetail?cinemaId=" + cinema.id),
-          cinema,
-        ),
-      );
+      cinemaId = cinema.id;
+      stage = "cinema-request";
+      const data = await source("cinemaDetail?cinemaId=" + cinemaId);
+      stage = "cinema-update";
+      checks.push(await ingestCinema(env, data, cinema));
     }
+    cinemaId = undefined;
+    stage = "catalog";
     const catalog = await updateCatalog(env);
     const result = {
       cinema: "两家影院",
@@ -725,9 +746,11 @@ async function tick(env) {
       checks,
       catalog,
     };
+    stage = "save-status";
     await set(env, "last_success", now());
     await set(env, "last_error", null);
     await set(env, "failures", 0);
+    stage = "delivery";
     await deliver(env);
     return result;
   } catch (error) {
@@ -752,11 +775,11 @@ async function tick(env) {
       "next_request",
       now() + Math.min(21600, 300 * 2 ** Math.min(failures, 6)),
     );
-    const msg = error.message?.startsWith("猫眼 HTTP")
+    const msg = error?.message?.startsWith("猫眼 HTTP")
       ? error.message
       : "本次数据检查失败，已退避重试；已有记录保留。";
     await set(env, "last_error", msg);
-    return { error: msg };
+    return { error: msg, checks, failure: { stage, cinemaId, reason: failureReason(error) } };
   } finally {
     delete env.DELIVERY_DEADLINE;
     const successfulAt = await get(env, "last_success");

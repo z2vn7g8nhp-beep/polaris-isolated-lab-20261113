@@ -1,4 +1,4 @@
-import {readFileSync,writeFileSync,mkdirSync} from 'node:fs';
+import {appendFileSync,readFileSync,writeFileSync,mkdirSync} from 'node:fs';
 import {vapidKeys} from './push.mjs';
 import {createRuntime,processRun} from './storage.mjs';
 
@@ -40,7 +40,27 @@ const files={'backend.enc.json':output.snapshot,'public.json':output.publicData}
 if(output.privateData)files['private.enc.json']=output.privateData;
 await persist(files);
 mkdirSync('docs/data',{recursive:true});writeFileSync('docs/data/state.json',JSON.stringify(output.publicData));
-const report={cinemasChecked:output.result.checks?.length||0,catalogRequests:output.result.catalog?.requests||0,catalogLists:output.result.catalog?.lists||[],catalogMoviesUpdated:output.result.catalog?.movies||0,catalogComplete:!!output.result.catalog?.complete,catalogPending:output.publicData.catalogPending,outcome:output.result.paused?'paused':output.result.cooldown?'cooldown':output.result.error?'error':output.result.busy?'busy':'checked',movies:output.publicData.movies.length,lastSuccess:output.publicData.lastSuccess,storageSaved:true};
+if (process.env.GITHUB_OUTPUT)
+  appendFileSync(process.env.GITHUB_OUTPUT, 'snapshot_ready=true\n');
+const { result, publicData } = output;
+const report = {
+  outcome: publicData.lastRunOutcome,
+  cinemasChecked: result.checks?.length || 0,
+  catalogRequests: result.catalog?.requests || 0,
+  catalogLists: result.catalog?.lists || [],
+  catalogMoviesUpdated: result.catalog?.movies || 0,
+  catalogComplete: !!result.catalog?.complete,
+  catalogPending: publicData.catalogPending,
+  movies: publicData.movies.length,
+  lastSuccess: publicData.lastSuccess,
+  storageSaved: true,
+};
+if (result.cooldown) {
+  report.nextRequest = result.next;
+  report.retryingAfterFailure = Boolean(publicData.lastError);
+}
+if (result.error)
+  report.failure = result.failure || { stage: 'runtime', reason: 'unexpected' };
 console.log(JSON.stringify(report));
 if(process.env.GITHUB_STEP_SUMMARY)writeFileSync(process.env.GITHUB_STEP_SUMMARY,'### Independent monitor\n\n```json\n'+JSON.stringify(report,null,2)+'\n```\n');
-if(output.result.error)process.exitCode=1;
+if (result.error || report.retryingAfterFailure) process.exitCode = 1;
